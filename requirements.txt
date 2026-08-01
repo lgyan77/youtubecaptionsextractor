@@ -1,0 +1,17 @@
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+google-api-python-client
+pytube
+pandas
+requests
+youtube-transcript-api
+# YouTube's bot checks change often; older releases fail to resolve audio formats
+# (stale n-challenge solver). Keep this floor current when downloads start failing.
+yt-dlp>=2026.7.4
+python-dotenv
+pytest
+selenium>=4
+openai-whisper
+torch
+pip-system-certs

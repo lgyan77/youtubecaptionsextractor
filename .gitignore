@@ -1,0 +1,59 @@
+# --- Secrets / credentials ---
+.env
+.env.*
+!.env.example
+config/*.json
+config/*.txt
+config/.env
+client_secrets.json
+token.json
+cookies.txt
+.token*
+
+# --- Python ---
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# --- Generated data (structure is recreated by src/config/settings.py) ---
+data/.cache/
+data/.pipeline.lock
+data/audio/
+data/captions/
+data/transcripts/
+data/raw/
+data/processed/
+data/runs/
+data/ig/
+data/logs/
+data/llm_reports/
+archive/
+
+# Keep placeholder files if added
+!**/.gitkeep
+
+# --- Models / large binaries ---
+*.webm
+*.mp4
+*.mp3
+*.wav
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.onnx
+*.lock
+*.incomplete
