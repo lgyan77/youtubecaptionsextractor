@@ -7,10 +7,20 @@ from src.pipeline import pipeline
 class Dummy:
     called = False
 
-def fake_ensure_cookies(*args, **kwargs):
+def fake_ensure_cookies(path, *args, **kwargs):
     Dummy.called = True
+    Path(path).write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tstub\n"
+    )
+    return Path(path)
 
 def test_cookies_first(monkeypatch, tmp_path):
+    # Redirect COOKIES_FILE into tmp_path so the real cookies_present() check
+    # runs against the stub the fake extractor writes, not the developer's own
+    # config/cookies.txt (which is gitignored and absent in CI).
+    cookies_file = tmp_path / 'cookies.txt'
+    monkeypatch.setattr(pipeline.settings, 'COOKIES_FILE', cookies_file)
     # monkeypatch ensure_cookies to avoid launching Selenium
     monkeypatch.setattr(pipeline, 'ensure_cookies', fake_ensure_cookies)
     # monkeypatch fetch_channel_videos to avoid external API and produce a small CSV
@@ -27,3 +37,4 @@ def test_cookies_first(monkeypatch, tmp_path):
         optional_preflight=True,
     )
     assert Dummy.called is True
+    assert cookies_file.exists()
