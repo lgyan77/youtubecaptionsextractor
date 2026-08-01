@@ -247,7 +247,7 @@ def download_audio_from_csv(
         shown = ", ".join(auth_blocked[:10]) + ("…" if len(auth_blocked) > 10 else "")
         logger.warning(
             f"{len(auth_blocked)} video(s) blocked by YouTube authentication: {shown}. "
-            "These stay eligible for retry. Verify your cookies (see QUICK_REFERENCE.md "
+            "These stay eligible for retry. Verify your cookies (see docs/QUICK_REFERENCE.md "
             "\"Verify\") and re-run; without working cookies they cannot be downloaded."
         )
     if return_downloaded_files:

@@ -1,6 +1,17 @@
 # YouTubeCaptionsExtractor
 
+[![CI](https://github.com/lgyan77/youtubecaptionsextractor/actions/workflows/ci.yml/badge.svg)](https://github.com/lgyan77/youtubecaptionsextractor/actions/workflows/ci.yml)
+
 Pipeline to fetch YouTube channel videos, transcripts, and optionally download audio for videos without transcripts.
+
+## Documentation
+| Guide | Purpose |
+|-------|---------|
+| [`docs/QUICK_REFERENCE.md`](docs/QUICK_REFERENCE.md) | Commands, flags, preflight checks, troubleshooting |
+| [`docs/COOKIES_GUIDE.md`](docs/COOKIES_GUIDE.md) | Exporting YouTube cookies that actually authenticate |
+| [`docs/INSTAGRAM_QUICKSTART.md`](docs/INSTAGRAM_QUICKSTART.md) | Instagram pipeline quickstart |
+| [`docs/INSTAGRAM_REQUIREMENTS.md`](docs/INSTAGRAM_REQUIREMENTS.md) | Instagram pipeline requirements |
+| [`docs/DISTRIBUTION_PLAN.md`](docs/DISTRIBUTION_PLAN.md) | Packaging & distribution notes |
 
 ## Features
 - Fetch channel uploads via YouTube Data API
@@ -13,15 +24,18 @@ Pipeline to fetch YouTube channel videos, transcripts, and optionally download a
 ```
 src/
   pipeline/        # videos, transcripts, audio, orchestration
+  instagram/       # Instagram collector pipeline
   config/          # settings.py loads .env
   utils/           # logging + IO helpers
-data/
+docs/              # documentation
+scripts/           # helper scripts (cookie extraction)
+tests/             # pytest suite
+data/              # CSVs, audio, logs (gitignored)
   raw/             # input & fetched CSVs
   processed/       # cleaned or enriched outputs
   audio/           # downloaded audio files
   captions/srt/    # SRT caption files (future)
   logs/            # app.log + backups
-archive/           # legacy scripts & old data backups
 config/            # secrets (gitignored) cookies/client_secrets/token
 ```
 
@@ -49,12 +63,18 @@ python -m src.pipeline.pipeline --channel_url "https://www.youtube.com/@username
 - New: `https://www.youtube.com/@username` (recommended)
 - Old: `https://www.youtube.com/channel/UC_xxx`
 - URL suffixes like `/shorts` or `/videos` are automatically handled
+
+## Tests
+```bash
+pip install -r requirements-dev.txt   # test deps only, no torch/whisper
+pytest -q
 ```
 
 ## Environment Variables (.env)
 - YOUTUBE_API_KEY: API key for Data API
 - LOG_LEVEL: INFO/DEBUG/etc
 - COOKIES_FILE, CLIENT_SECRETS_FILE, DATA_DIR override
+- AGE_GATE_CANARY_VIDEO_ID, COOKIES_EXPIRY_WARN_DAYS: cookie preflight tuning
 
 ## CSV Schemas
 videos.csv:
@@ -68,7 +88,7 @@ Any overwritten CSV is backed up to data/logs/backups/<name>_<timestamp>.csv
 
 ## Authenticated downloads (cookies)
 - Some videos require cookies for access (age/region restrictions).
-- See `scripts/COOKIES_GUIDE.md` for step-by-step extraction methods.
+- See `docs/COOKIES_GUIDE.md` for step-by-step extraction methods.
 - Default cookies path: `config/cookies.txt` (gitignored). You can override via `.env` using `COOKIES_FILE`.
 
 ## Automated cookie extraction
@@ -88,7 +108,6 @@ Options:
 Cookies will be saved to `config/cookies.txt` in Netscape format and are gitignored. The pipeline will pick them up automatically for audio downloads.
 
 ## Roadmap
-- Tests (pytest)
 - Transcript cleaning & enrichment
 - Captions SRT integration
 - Error retry/backoff

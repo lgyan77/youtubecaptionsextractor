@@ -706,7 +706,7 @@ def run_pipeline_auto(
                 f"Auto mode stopped: {stalled_batches} consecutive batches cleared no videos "
                 f"(remaining={remaining}/{total}). Progress is saved. Check data/logs/app.log for "
                 "the per-video reason — if it is a YouTube sign-in/age wall, verify your cookies "
-                "(see QUICK_REFERENCE.md \"Verify\") and re-run. "
+                "(see docs/QUICK_REFERENCE.md \"Verify\") and re-run. "
                 "Pass --auto_max_stalled_batches 0 to disable this guard."
             )
             return True
@@ -886,7 +886,7 @@ def run_pipeline(
                 f"Tried extracting to {settings.COOKIES_FILE} and failed.\n"
                 f"- Ensure you sign in during extraction window (use --wait).\n"
                 f"- Optionally pass --user_data_dir and --profile to reuse an existing Chrome session.\n"
-                f"- Manual method: see scripts/COOKIES_GUIDE.md and save to {settings.COOKIES_FILE}."
+                f"- Manual method: see docs/COOKIES_GUIDE.md and save to {settings.COOKIES_FILE}."
             )
             logger.error(msg)
             raise SystemExit(msg)

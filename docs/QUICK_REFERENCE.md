@@ -4,7 +4,7 @@
 
 ### Instagram (public profiles)
 
-- **Docs**: See `INSTAGRAM_QUICKSTART.md` and `INSTAGRAM_REQUIREMENTS.md`.
+- **Docs**: See [`INSTAGRAM_QUICKSTART.md`](INSTAGRAM_QUICKSTART.md) and [`INSTAGRAM_REQUIREMENTS.md`](INSTAGRAM_REQUIREMENTS.md).
 - **Important**: Instagram automation generally requires being logged in (cookies). This project supports reading cookies from your local browser session (recommended: Firefox).
 
 ### Required: YouTube Data API Key
@@ -137,7 +137,7 @@ to another age-restricted video if that happens.
 - Cookies expire; `cookies_expiry` warns 7 days ahead (tune with `COOKIES_EXPIRY_WARN_DAYS`), re-export via Method 1
 - Bulk downloading while authenticated risks account restriction — consider a throwaway account
 
-**Full guide:** See `scripts/COOKIES_GUIDE.md` for detailed instructions
+**Full guide:** See [`COOKIES_GUIDE.md`](COOKIES_GUIDE.md) for detailed instructions
 
 ---
 
@@ -324,7 +324,7 @@ Notes:
 - Cookies are now also passed into **yt-dlp audio downloads** (not just extracted with `--cookies_first`).
 - `config/cookies.txt` must be in **Netscape cookies format** (exported by browser / extension), not a pasted header/token blob.
 - If extraction fails or cookies remain missing, the pipeline stops with guidance.
-- Manual methods: see `scripts/COOKIES_GUIDE.md`.
+- Manual methods: see [`COOKIES_GUIDE.md`](COOKIES_GUIDE.md).
 
 ### Interpreting transcript statuses
 `data/raw/transcripts/transcripts.csv` includes a `status` column:
@@ -479,12 +479,12 @@ pytest -v
 
 | File | Purpose |
 |------|---------|
-| **README.md** | Usage guide & quickstart |
-| **REORGANIZATION_SUMMARY.md** | Complete migration details |
-| **BEFORE_AFTER.md** | Visual transformation |
-| **NEXT_STEPS.md** | Action items & troubleshooting |
-| **COMPLETION_STATUS.md** | Final status & checklist |
-| **THIS FILE** | Quick reference card |
+| [`../README.md`](../README.md) | Usage guide & quickstart |
+| **THIS FILE** | Quick reference card: commands, flags, preflight checks, troubleshooting |
+| [`COOKIES_GUIDE.md`](COOKIES_GUIDE.md) | Exporting YouTube cookies that actually authenticate |
+| [`INSTAGRAM_QUICKSTART.md`](INSTAGRAM_QUICKSTART.md) | Instagram pipeline quickstart |
+| [`INSTAGRAM_REQUIREMENTS.md`](INSTAGRAM_REQUIREMENTS.md) | Instagram pipeline requirements |
+| [`DISTRIBUTION_PLAN.md`](DISTRIBUTION_PLAN.md) | Packaging & distribution notes |
 
 ---
 
@@ -492,12 +492,14 @@ pytest -v
 
 ```
 YouTubeCaptionsExtractor/
+├── README.md     → Usage guide & quickstart
 ├── src/          → Python code
-├── data/         → CSVs, audio, logs
-├── config/       → Secrets (gitignored)
+├── docs/         → Documentation (you are here)
+├── scripts/      → Helper scripts
 ├── tests/        → pytest tests
-├── archive/      → Old scripts/data
-└── [docs].md     → Documentation
+├── data/         → CSVs, audio, logs (gitignored)
+├── config/       → Secrets (gitignored)
+└── archive/      → Old scripts/data (gitignored)
 ```
 
 ---
@@ -516,7 +518,7 @@ YouTubeCaptionsExtractor/
 
 ```bash
 # Is everything working?
-pytest -v                    # Should show 3 passed
+pytest -q                    # All tests should pass
 python -m src.pipeline.pipeline --help  # Should show help
 cat .env                     # Should have YOUTUBE_API_KEY
 ```

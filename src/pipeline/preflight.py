@@ -310,7 +310,7 @@ def _check_cookies_auth_names(path: Path) -> CheckResult:
         + "). These are HttpOnly, so a browser-console/document.cookie export cannot capture them "
         "and age-restricted downloads will fail with 'Sign in to confirm your age'. "
         "Re-export with a cookies.txt browser extension from a private window "
-        "(see scripts/COOKIES_GUIDE.md)",
+        "(see docs/COOKIES_GUIDE.md)",
     )
 
 
@@ -358,7 +358,7 @@ def _check_cookies_expiry(path: Path, *, warn_within_days: int | None = None) ->
             CheckStatus.WARN,
             f"session cookies expired {abs(days_left):.1f} days ago ({soonest_name}). "
             "Age-restricted downloads will fail until you re-export "
-            "(see scripts/COOKIES_GUIDE.md)",
+            "(see docs/COOKIES_GUIDE.md)",
         )
     if days_left <= warn_within_days:
         return CheckResult(
@@ -441,7 +441,7 @@ def _check_cookies_age_gate(cookies_path: Path, video_id: str | None = None) -> 
             CheckStatus.WARN,
             f"cookies do not unlock age-restricted videos (canary {video_id} still asks to "
             "confirm your age). Downloads of age-gated videos will fail. Re-export cookies "
-            "from a logged-in, age-verified account (see scripts/COOKIES_GUIDE.md)",
+            "from a logged-in, age-verified account (see docs/COOKIES_GUIDE.md)",
         )
     if authed.error and authed.age_limit is None:
         return CheckResult(

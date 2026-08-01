@@ -1,0 +1,18 @@
+# Dependencies needed to run the test suite (used by CI).
+#
+# The ML stack from requirements.txt (torch, openai-whisper) is deliberately excluded:
+# whisper_transcribe imports it lazily and the tests substitute fakes, so CI does not need
+# the ~2.5 GB of CUDA wheels those pull in on Linux. Install requirements.txt instead if you
+# want to actually run transcription.
+
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+google-api-python-client
+pandas
+requests
+youtube-transcript-api
+yt-dlp>=2026.7.4
+python-dotenv
+selenium>=4
+pytest
