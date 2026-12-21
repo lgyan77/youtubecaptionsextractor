@@ -12,6 +12,19 @@ yt-dlp>=2026.7.4
 python-dotenv
 pytest
 selenium>=4
-openai-whisper
-torch
+# Prevents the machine sleeping mid-run (caffeinate/SetThreadExecutionState/D-Bus).
+# Optional: pipeline.py degrades to a warning when it is missing.
+wakepy>=1.0
+
+# Transcription stack (imported lazily by src/pipeline/whisper_transcribe.py).
+whisperx>=3.7.4
+# pyannote and speechbrain call torchaudio.list_audio_backends(), which torchaudio
+# removes in 2.9. Lift these caps only once whisperx no longer trips the warning.
+torch<2.9
+torchaudio<2.9
+# whisper_transcribe patches pyannote.audio.core internals to register torch.load
+# safe globals, so it is pinned below the next major that may move those modules.
+pyannote.audio>=3.4,<4
+omegaconf>=2.3
+
 pip-system-certs

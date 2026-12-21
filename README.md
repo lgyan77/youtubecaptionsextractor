@@ -75,6 +75,8 @@ pytest -q
 - LOG_LEVEL: INFO/DEBUG/etc
 - COOKIES_FILE, CLIENT_SECRETS_FILE, DATA_DIR override
 - AGE_GATE_CANARY_VIDEO_ID, COOKIES_EXPIRY_WARN_DAYS: cookie preflight tuning
+- WHISPER_CPU_WATCHDOG_SECONDS: per-file timeout for isolated CPU transcription (default 7200)
+- WHISPERX_BATCH_SIZE, WHISPERX_HEARTBEAT_SECONDS: WhisperX memory/progress tuning
 
 ## CSV Schemas
 videos.csv:

@@ -326,6 +326,40 @@ Notes:
 - If extraction fails or cookies remain missing, the pipeline stops with guidance.
 - Manual methods: see [`COOKIES_GUIDE.md`](COOKIES_GUIDE.md).
 
+### Keeping the machine awake
+A full channel is hours of downloading and transcribing. If the machine sleeps, the network
+drops and the run stalls until someone touches the keyboard. The pipeline holds an OS
+sleep-prevention lock for the length of a run (via `wakepy`, installed by
+`requirements.txt`) and releases it on exit. Look for this line near the start:
+
+```
+Sleep prevention active for this run (method=caffeinate). The display may still switch off; the machine will not sleep.
+```
+
+The lock is optional — if `wakepy` is missing or the platform is unsupported, the run still
+starts and logs a warning instead. Settings the lock cannot cover:
+
+- **macOS**: stay on the power adapter and **keep the lid open**. Closing the lid sleeps the
+  machine regardless of the lock unless an external display and keyboard are attached.
+  Enable "Wake for network access" in System Settings → Battery / Energy Saver.
+- **Windows**: check the Wi-Fi adapter's power saving under Device Manager → Network
+  adapters → *your adapter* → Properties → Advanced → Power Saving Mode → Maximum
+  Performance.
+
+To prevent sleep manually (e.g. `wakepy` unavailable, or you are running something other
+than the pipeline):
+
+```bash
+# macOS: sleep is blocked only while the wrapped command runs
+caffeinate -ims ./run_pipeline.sh --channel_url "https://www.youtube.com/@username" --auto
+```
+
+```powershell
+# Windows: change the plan, then restore your previous values afterwards
+powercfg /change standby-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
+```
+
 ### Interpreting transcript statuses
 `data/raw/transcripts/transcripts.csv` includes a `status` column:
 - `transcript_available`: transcript fetched successfully via API
@@ -585,6 +619,19 @@ Each transcript is a JSON file like:
 - `--languages_hint`: Comma-separated language codes to prefer (e.g. `en,es,fr`)
 - `--whisper_device`: cpu or cuda
 - `--whisper_compute_type`: float32, int8, etc.
+- `--whisper_watchdog_seconds`: per-file timeout that also isolates each file in its own
+  process. Left unset, CPU runs isolate by default (`WHISPER_CPU_WATCHDOG_SECONDS`, 7200s)
+  and cuda/mps runs stay in-process. Pass `0` to force in-process transcription.
+
+#### Memory on CPU runs
+Long audio at `medium`/`float32` on CPU can peak high enough for macOS to `SIGKILL` the
+run ("Killed: 9"), which no handler can catch. Two defences:
+- Per-file process isolation is on by default, so memory returns to the OS after each
+  file instead of ratcheting up, and a kill costs one video rather than the whole run.
+- `--whisper_compute_type int8` cuts model memory substantially for a small accuracy cost.
+
+Each `Saved transcript:` log line reports `peak_rss`, the high-water memory for the
+process that produced it — use it to size the model and compute type for your machine.
 
 #### Model selection: speed vs. accuracy
 - The default model is `medium` (good balance for most users).
@@ -593,6 +640,13 @@ Each transcript is a JSON file like:
 - **Best accuracy (slowest, needs lots of VRAM):** `large-v3`
 - **Fastest (least accurate):** `tiny` or `base`
 - For non-English, use the non-`.en` models (e.g. `medium`, `large-v3`).
+
+#### Compute type: memory vs. accuracy
+- `float32` (default): full precision, largest memory footprint.
+- `int8`: stores weights as 8-bit integers, roughly a quarter of the memory. Slightly more
+  errors on hard audio (quiet speech, strong accents, noise); usually unnoticeable on clear speech.
+- Reach for `int8` first when a long file is killed — it keeps the `medium` model's quality
+  advantage, whereas dropping to `small`/`base` loses more accuracy.
 
 **Example:**
 - Use default (medium):

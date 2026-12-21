@@ -39,12 +39,18 @@ def test_whisper_runs_only_when_audio_downloaded(monkeypatch, tmp_path):
     called = {"n": 0}
 
     def fake_transcribe(files, **_kwargs):
-        called["n"] = len(files)
+        called["n"] += len(files)
+
+    def fake_watchdog(_audio_file, **_kwargs):
+        called["n"] += 1
 
     # Monkeypatch the imported function by patching module attribute after import.
     import src.pipeline.whisper_transcribe as wt
 
     monkeypatch.setattr(wt, "transcribe_audio_files", fake_transcribe)
+    # CPU runs isolate each file in a subprocess by default, so stub that route as well:
+    # this test is about the hook firing once per download, not which route it takes.
+    monkeypatch.setattr(pipeline, "_run_whisperx_watchdog", fake_watchdog)
     monkeypatch.setattr(pipeline, "merge_whisperx_json_into_transcripts_csv", lambda *_args, **_kwargs: None)
 
     pipeline.run_pipeline(

@@ -8,13 +8,14 @@ import ast
 import errno
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime, UTC
 from pathlib import Path
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from typing import Iterator
 import pandas as pd
 from src.pipeline.videos import fetch_channel_videos
@@ -22,6 +23,7 @@ from src.pipeline.transcripts import fetch_transcripts
 from src.pipeline.audio import download_audio_from_csv, RateLimitedStop
 from src.pipeline.cookies import ensure_cookies, cookies_present
 from src.pipeline.preflight import run_preflight, run_preflight_optional
+from src.pipeline.export_transcript_docs import EXCEL_MAX_CELL_CHARS, export_if_needed
 from src.pipeline.transcripts_merge import (
     merge_whisperx_json_into_transcripts_csv,
     merge_whisperx_jsons_into_transcripts_csv,
@@ -162,6 +164,54 @@ def _pipeline_lock() -> Iterator[None]:
             os.close(fd)
         except Exception:
             pass
+
+
+@contextmanager
+def _keep_awake() -> Iterator[None]:
+    """
+    Hold an OS sleep-prevention lock for the length of the run.
+
+    A full channel is hours of downloading and transcribing. If the machine sleeps midway
+    the network drops and nothing progresses until someone touches the keyboard, so the run
+    silently stalls. wakepy wraps the platform mechanism (caffeinate on macOS,
+    SetThreadExecutionState on Windows, D-Bus inhibitors on Linux) and releases it on exit.
+
+    The lock is a convenience, never a prerequisite: a missing package or an unsupported
+    platform downgrades to a warning so the run still starts.
+    """
+    try:
+        from wakepy import keep
+    except ImportError:
+        logger.warning(
+            "wakepy is not installed, so this machine may sleep mid-run and stall it. "
+            "Install it (pip install -r requirements.txt) or prevent sleep manually — "
+            "see docs/QUICK_REFERENCE.md \"Keeping the machine awake\"."
+        )
+        yield
+        return
+
+    with ExitStack() as stack:
+        mode = None
+        try:
+            mode = stack.enter_context(keep.running())
+        except Exception as exc:
+            # Activation failures must not be fatal, but body exceptions must still
+            # propagate, hence guarding only the acquisition.
+            logger.warning(f"Could not prevent sleep for this run ({exc}); continuing without it.")
+
+        if mode is not None:
+            if getattr(mode, "active", False):
+                logger.info(
+                    f"Sleep prevention active for this run (method={getattr(mode, 'used_method', 'unknown')}). "
+                    "The display may still switch off; the machine will not sleep."
+                )
+            else:
+                logger.warning(
+                    "Sleep prevention could not be activated on this platform; "
+                    "see docs/QUICK_REFERENCE.md \"Keeping the machine awake\"."
+                )
+
+        yield
 
 
 def _channel_slug(channel_url: str) -> str:
@@ -558,6 +608,67 @@ def _record_whisper_in_progress(*, transcripts_csv: Path, video_id: str, channel
         return
 
 
+def _youtube_is_reachable(host: str = "www.youtube.com") -> bool:
+    """
+    Resolve YouTube's hostname, used only to explain why a run stalled.
+
+    A machine that cannot resolve the host produces exactly the same "no progress"
+    signature as a sign-in wall, but needs a completely different fix, so telling the two
+    apart keeps the guidance honest.
+    """
+    try:
+        socket.getaddrinfo(host, 443)
+        return True
+    except OSError:
+        return False
+
+
+def _stall_diagnosis() -> str:
+    if _youtube_is_reachable():
+        return (
+            "Check data/logs/app.log for the per-video reason — if it is a YouTube "
+            "sign-in/age wall, verify your cookies (see docs/QUICK_REFERENCE.md \"Verify\")."
+        )
+    return (
+        "www.youtube.com does not resolve from this machine, so no video could be fetched. "
+        "This is a network/DNS problem rather than a cookie problem — restore connectivity "
+        "and re-run; nothing else needs changing."
+    )
+
+
+def _resolve_whisper_watchdog_seconds(whisper_watchdog_seconds: int | None, *, device: str) -> int:
+    """
+    Decide whether WhisperX runs per-file in a subprocess, and for how long.
+
+    In-process CPU transcription keeps the cached model plus the largest file's peak
+    allocation in one long-lived process, so resident memory only ratchets upwards and
+    one oversized file can get the whole run OOM-killed (SIGKILL, no recovery). Running
+    each file in a subprocess returns that memory to the OS on exit and confines a kill
+    to a single video, so CPU runs default to it.
+
+    None means "choose for me"; pass 0 explicitly to force in-process transcription.
+    """
+    if whisper_watchdog_seconds is not None:
+        return max(0, int(whisper_watchdog_seconds))
+    d = (device or "").lower().strip()
+    if d.startswith("cuda") or d == "mps":
+        return 0
+    return max(0, int(settings.WHISPER_CPU_WATCHDOG_SECONDS))
+
+
+def _log_whisper_isolation_mode(watchdog_seconds: int, *, device: str) -> None:
+    if watchdog_seconds > 0:
+        logger.info(
+            f"WhisperX isolation: per-file subprocess on {device} (timeout={watchdog_seconds}s). "
+            f"Memory is reclaimed after each file; an OOM kill loses one video, not the run."
+        )
+    else:
+        logger.warning(
+            f"WhisperX isolation: in-process on {device}. Resident memory accumulates across "
+            f"files and an OOM kill ends the whole run. Omit --whisper_watchdog_seconds to isolate."
+        )
+
+
 def _run_whisperx_watchdog(
     audio_file: Path,
     *,
@@ -601,6 +712,17 @@ def _run_whisperx_watchdog(
 
     try:
         subprocess.run(cmd, check=True, env=env, timeout=max(1, int(timeout_seconds)))
+    except subprocess.CalledProcessError as e:
+        from src.pipeline.whisper_transcribe import MODEL_UNAVAILABLE_EXIT_CODE, WhisperModelUnavailableError
+
+        if e.returncode == MODEL_UNAVAILABLE_EXIT_CODE:
+            # Every file would fail identically, so stop the run instead of churning
+            # through the backlog re-attempting a model this machine cannot load.
+            raise WhisperModelUnavailableError(
+                f"WhisperX could not load model '{model}' in the transcription subprocess "
+                f"(see traceback above). Stopping run — videos will be retried next run."
+            ) from e
+        raise
     except subprocess.TimeoutExpired as e:
         # Best-effort cleanup of partial output file.
         out_json = output_dir / f"{audio_file.stem}.json"
@@ -610,6 +732,36 @@ def _run_whisperx_watchdog(
         except Exception:
             pass
         raise TimeoutError(f"whisperx watchdog timeout after {timeout_seconds}s: {audio_file.name}") from e
+
+
+def _export_docs_after_completion(
+    transcripts_csv: Path,
+    *,
+    enabled: bool,
+    max_chars: int,
+    trigger_chars: int | None,
+) -> None:
+    """Write readable Markdown documents once every video has a transcript.
+
+    Runs only on a complete run, so partial output is never mistaken for the
+    finished corpus. A failure here cannot fail the run: the transcripts are
+    already saved and the export can be repeated on its own.
+    """
+    if not enabled:
+        return
+    try:
+        export_if_needed(
+            transcripts_csv,
+            max_chars=max_chars,
+            trigger_chars=trigger_chars,
+        )
+    except Exception as e:
+        logger.warning(
+            "Transcripts are complete but the Markdown export failed: %s. "
+            "Re-run it on its own with: python -m src.pipeline.export_transcript_docs '%s'",
+            e,
+            transcripts_csv,
+        )
 
 
 def run_pipeline_auto(
@@ -631,9 +783,12 @@ def run_pipeline_auto(
     whisper_compute_type: str = "float32",
     discard_whisper_json: bool = False,
     whisper_fail_mode: str = "skip",
-    whisper_watchdog_seconds: int = 0,
+    whisper_watchdog_seconds: int | None = None,
     sleep_on_rate_limit_seconds: int = 3600,
     max_stalled_batches: int = 3,
+    export_docs: bool = True,
+    docs_max_chars: int | None = None,
+    docs_trigger_chars: int | None = None,
 ) -> None:
     """
     Automated batching: loops over batches until channel is complete (or max_batches reached).
@@ -643,6 +798,10 @@ def run_pipeline_auto(
     """
     if batch_size <= 0:
         raise ValueError("--max_videos/--batch_size must be >= 1")
+
+    whisper_watchdog_seconds = _resolve_whisper_watchdog_seconds(whisper_watchdog_seconds, device=whisper_device)
+    if whisper_after_audio:
+        _log_whisper_isolation_mode(whisper_watchdog_seconds, device=whisper_device)
 
     if cookies_first:
         ensure_cookies(settings.COOKIES_FILE, wait_seconds=wait_seconds, user_data_dir=user_data_dir, profile=profile)
@@ -704,18 +863,23 @@ def run_pipeline_auto(
         if max_stalled_batches and stalled_batches >= max_stalled_batches:
             logger.error(
                 f"Auto mode stopped: {stalled_batches} consecutive batches cleared no videos "
-                f"(remaining={remaining}/{total}). Progress is saved. Check data/logs/app.log for "
-                "the per-video reason — if it is a YouTube sign-in/age wall, verify your cookies "
-                "(see docs/QUICK_REFERENCE.md \"Verify\") and re-run. "
+                f"(remaining={remaining}/{total}). Progress is saved. {_stall_diagnosis()} "
                 "Pass --auto_max_stalled_batches 0 to disable this guard."
             )
             return True
         return False
 
+    # Kept for the closing summary: "Pipeline completed" alone reads as "the work is done"
+    # even when the loop bailed out early, which is misleading when videos remain.
+    remaining: int | None = None
+    total: int | None = None
+    stop_reason: str | None = None
+
     while True:
         if max_batches and batch_num >= max_batches:
             remaining, total = _compute_remaining_for_channel(videos_csv=videos_all_csv, transcripts_csv=transcripts_csv)
             logger.warning(f"Auto mode stopped (max_batches={max_batches}). Remaining={remaining}/{total}.")
+            stop_reason = f"batch limit reached (max_batches={max_batches})"
             break
 
         batch_num += 1
@@ -733,6 +897,7 @@ def run_pipeline_auto(
                 logger.info("All videos processed successfully: transcripts are available for every video (API or WhisperX).")
             else:
                 logger.warning(f"No eligible videos selected for current phase. Remaining={remaining}/{total}.")
+                stop_reason = "no eligible videos for the current phase"
             break
 
         logger.info(f"[auto] Batch {batch_num}: selected {len(vids_selected)} videos")
@@ -750,6 +915,7 @@ def run_pipeline_auto(
             remaining, total = _compute_remaining_for_channel(videos_csv=videos_all_csv, transcripts_csv=transcripts_csv)
             logger.info(f"[auto] Audio disabled. Remaining={remaining}/{total}.")
             if _should_stop_for_stall(remaining, total):
+                stop_reason = f"no progress for {stalled_batches} consecutive batches"
                 break
             continue
 
@@ -855,9 +1021,27 @@ def run_pipeline_auto(
             break
 
         if _should_stop_for_stall(remaining, total):
+            stop_reason = f"no progress for {stalled_batches} consecutive batches"
             break
 
-    logger.info("Pipeline completed")
+    if remaining == 0:
+        _export_docs_after_completion(
+            transcripts_csv,
+            enabled=export_docs,
+            max_chars=docs_max_chars if docs_max_chars is not None else settings.TRANSCRIPT_DOCS_MAX_CHARS,
+            trigger_chars=docs_trigger_chars,
+        )
+
+    if remaining is None:
+        logger.info("Pipeline completed")
+    elif remaining == 0:
+        logger.info(f"Pipeline completed: all {total} videos have transcripts.")
+    else:
+        logger.warning(
+            f"Pipeline stopped early — {stop_reason or 'reason unrecorded'}. "
+            f"{remaining}/{total} videos still lack transcripts. "
+            "Progress is saved; re-run the same command to continue."
+        )
 
 
 def run_pipeline(
@@ -876,8 +1060,15 @@ def run_pipeline(
     whisper_device: str = "cpu",
     whisper_compute_type: str = "float32",
     discard_whisper_json: bool = False,
-    whisper_watchdog_seconds: int = 0,
+    whisper_watchdog_seconds: int | None = None,
+    export_docs: bool = True,
+    docs_max_chars: int | None = None,
+    docs_trigger_chars: int | None = None,
 ):
+    whisper_watchdog_seconds = _resolve_whisper_watchdog_seconds(whisper_watchdog_seconds, device=whisper_device)
+    if whisper_after_audio:
+        _log_whisper_isolation_mode(whisper_watchdog_seconds, device=whisper_device)
+
     if cookies_first:
         ensure_cookies(settings.COOKIES_FILE, wait_seconds=wait_seconds, user_data_dir=user_data_dir, profile=profile)
         if not cookies_present(settings.COOKIES_FILE):
@@ -911,6 +1102,10 @@ def run_pipeline(
         raise SystemExit("Aborted by user (existing run data found).")
 
     videos_csv = fetch_channel_videos(channel_url)
+    # Held before batching narrows videos_csv. The closing summary judges only the
+    # batch, which is right for "did this run do its work", but the Markdown export
+    # has to judge the whole channel or it would publish a partial corpus.
+    videos_all_csv = videos_csv
     if max_videos is not None:
         if resume_mode:
             videos_csv = _limit_to_next_unfinished_videos_csv_phase_aware(
@@ -936,7 +1131,7 @@ def run_pipeline(
                 )
             else:
                 logger.info("No eligible videos selected for this run (selected=0). Nothing to do.")
-            logger.info("Pipeline completed")
+            logger.info("Pipeline ended: no work selected for this run.")
             return
     except Exception:
         pass
@@ -1023,7 +1218,9 @@ def run_pipeline(
                 f"Details: {e}"
             )
 
-    # End-of-run completion message
+    # End-of-run summary. The closing line has to state the shortfall: "Pipeline completed"
+    # on its own reads as "all done" and hides the fact that videos were left behind.
+    outstanding: tuple[int, int] | None = None
     try:
         vids = pd.read_csv(videos_csv, dtype=str, keep_default_na=False)
         target_ids = set(vids["videoId"].astype(str)) if "videoId" in vids.columns else set()
@@ -1033,17 +1230,38 @@ def run_pipeline(
         if not remaining:
             logger.info("All videos processed successfully: transcripts are available for every video (API or WhisperX).")
         else:
+            outstanding = (len(remaining), len(target_ids))
             if not whisper_after_audio:
                 logger.warning(
-                    f"Run incomplete: {len(remaining)}/{len(target_ids)} videos still lack transcripts. "
-                    "WhisperX is disabled (--no_whisper), so audio-only runs will not complete transcripts. "
-                    "Re-run without --no_whisper to transcribe downloaded audio."
+                    "WhisperX is disabled (--no_whisper), so an audio-only run cannot complete "
+                    "transcripts. Re-run without --no_whisper to transcribe the downloaded audio."
                 )
-            else:
-                logger.warning(f"Run incomplete: {len(remaining)}/{len(target_ids)} videos still lack transcripts. Re-run later to retry.")
     except Exception:
         pass
-    logger.info("Pipeline completed")
+
+    if outstanding:
+        logger.warning(
+            f"Pipeline ended with work outstanding: {outstanding[0]}/{outstanding[1]} videos "
+            "still lack transcripts. Progress is saved; re-run to continue."
+        )
+    else:
+        channel_remaining, channel_total = _compute_remaining_for_channel(
+            videos_csv=videos_all_csv, transcripts_csv=transcripts_csv
+        )
+        if channel_remaining:
+            logger.info(
+                f"This run's videos are all transcribed, but {channel_remaining}/{channel_total} "
+                "in the channel still are. Skipping the Markdown export until the channel is "
+                "complete, so the documents cannot be mistaken for the full corpus."
+            )
+        else:
+            _export_docs_after_completion(
+                transcripts_csv,
+                enabled=export_docs,
+                max_chars=docs_max_chars if docs_max_chars is not None else settings.TRANSCRIPT_DOCS_MAX_CHARS,
+                trigger_chars=docs_trigger_chars,
+            )
+        logger.info("Pipeline completed")
 
 
 def main():
@@ -1069,7 +1287,45 @@ def main():
     parser.add_argument('--whisper_device', type=str, default="cpu", help="WhisperX device: cpu or cuda (default: cpu)")
     parser.add_argument('--whisper_compute_type', type=str, default="float32", help="WhisperX compute type (default: float32)")
     parser.add_argument('--discard_whisper_json', action='store_true', help='Delete WhisperX JSON files after merging into transcripts.csv')
-    parser.add_argument('--whisper_watchdog_seconds', type=int, default=0, help='Hard timeout for WhisperX per-audio transcription (0 = disabled).')
+    parser.add_argument(
+        '--whisper_watchdog_seconds',
+        type=int,
+        default=None,
+        help=(
+            'Hard timeout for WhisperX per-audio transcription, which also isolates each file '
+            'in its own process. Defaults to WHISPER_CPU_WATCHDOG_SECONDS on CPU (bounds memory) '
+            'and to disabled on cuda/mps. Pass 0 to force in-process transcription.'
+        ),
+    )
+    parser.add_argument(
+        '--no_docs',
+        action='store_true',
+        help=(
+            'Skip the readable Markdown export at the end of a complete run. By default a '
+            'finished run exports transcripts to Markdown documents when the CSV has cells '
+            f'above the {EXCEL_MAX_CELL_CHARS:,}-character spreadsheet limit '
+            'or is too large to paste into an AI chat in one piece.'
+        ),
+    )
+    parser.add_argument(
+        '--docs_max_chars',
+        type=int,
+        default=None,
+        help=(
+            'Characters per exported Markdown document '
+            f'(default TRANSCRIPT_DOCS_MAX_CHARS, currently {settings.TRANSCRIPT_DOCS_MAX_CHARS:,}). '
+            'Transcripts are never split, so documents come out near this size, not exactly on it.'
+        ),
+    )
+    parser.add_argument(
+        '--docs_trigger_chars',
+        type=int,
+        default=None,
+        help=(
+            'Total transcript characters above which the export runs (defaults to --docs_max_chars). '
+            'An over-limit cell triggers the export regardless of this value.'
+        ),
+    )
     args = parser.parse_args()
     preferred_langs = [l.strip() for l in args.langs.split(',')] if args.langs else None
     max_videos = 1 if args.first_video_only else args.max_videos
@@ -1077,7 +1333,7 @@ def main():
     if args.auto and whisper_fail_mode == "stop":
         whisper_fail_mode = "skip"
 
-    with _pipeline_lock():
+    with _keep_awake(), _pipeline_lock():
         if args.auto:
             run_pipeline_auto(
                 args.channel_url,
@@ -1100,6 +1356,9 @@ def main():
                 discard_whisper_json=args.discard_whisper_json,
                 whisper_fail_mode=whisper_fail_mode,
             whisper_watchdog_seconds=args.whisper_watchdog_seconds,
+                export_docs=not args.no_docs,
+                docs_max_chars=args.docs_max_chars,
+                docs_trigger_chars=args.docs_trigger_chars,
             )
         else:
             run_pipeline(
@@ -1119,6 +1378,9 @@ def main():
                 whisper_compute_type=args.whisper_compute_type,
                 discard_whisper_json=args.discard_whisper_json,
             whisper_watchdog_seconds=args.whisper_watchdog_seconds,
+                export_docs=not args.no_docs,
+                docs_max_chars=args.docs_max_chars,
+                docs_trigger_chars=args.docs_trigger_chars,
             )
 
 if __name__ == '__main__':

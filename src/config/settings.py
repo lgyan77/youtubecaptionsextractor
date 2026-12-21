@@ -36,5 +36,17 @@ AGE_GATE_CANARY_VIDEO_ID = os.getenv("AGE_GATE_CANARY_VIDEO_ID", "Tq92D6wQ1mg")
 # lose authentication midway.
 COOKIES_EXPIRY_WARN_DAYS = int(os.getenv("COOKIES_EXPIRY_WARN_DAYS", "7"))
 
+# Per-file timeout applied when CPU transcription runs in its own subprocess (the
+# default — see _resolve_whisper_watchdog_seconds). Generous enough for multi-hour
+# audio at roughly 0.3x realtime, since exceeding it discards that video's output.
+WHISPER_CPU_WATCHDOG_SECONDS = int(os.getenv("WHISPER_CPU_WATCHDOG_SECONDS", "7200"))
+
+# Transcript characters per exported Markdown document, chosen so the rendered
+# document — transcripts plus headings and per-video metadata — stays under
+# 300,000 characters, roughly 75,000 tokens. Also the threshold above which a
+# completed run exports at all. A single transcript longer than this still gets a
+# document of its own rather than being split, so it can exceed the limit.
+TRANSCRIPT_DOCS_MAX_CHARS = int(os.getenv("TRANSCRIPT_DOCS_MAX_CHARS", "290000"))
+
 for p in [RAW_DIR / "videos", RAW_DIR / "captions", RAW_DIR / "transcripts", PROCESSED_DIR / "transcripts", LOG_DIR, BACKUP_DIR, RUNS_DIR, AUDIO_DIR, CAPTIONS_SRT_DIR, WHISPER_TRANSCRIPTS_DIR]:
     p.mkdir(parents=True, exist_ok=True)

@@ -1,9 +1,13 @@
 # Dependencies needed to run the test suite (used by CI).
 #
-# The ML stack from requirements.txt (torch, openai-whisper) is deliberately excluded:
+# The ML stack from requirements.txt (whisperx, torch, torchaudio, pyannote.audio,
+# omegaconf) is deliberately excluded:
 # whisper_transcribe imports it lazily and the tests substitute fakes, so CI does not need
 # the ~2.5 GB of CUDA wheels those pull in on Linux. Install requirements.txt instead if you
 # want to actually run transcription.
+#
+# wakepy is likewise excluded: the sleep-prevention lock is optional at runtime and the tests
+# substitute a fake module for it.
 
 google-auth
 google-auth-oauthlib

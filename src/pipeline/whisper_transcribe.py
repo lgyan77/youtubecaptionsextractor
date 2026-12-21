@@ -4,9 +4,15 @@ import time
 import argparse
 import os
 import inspect
+import sys
 import threading
 from contextlib import contextmanager
 from typing import Dict, Tuple, Any
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - POSIX only; project targets macOS/Linux
+    resource = None  # type: ignore[assignment]
 
 from src.config.settings import AUDIO_DIR, WHISPER_TRANSCRIPTS_DIR
 from src.utils.logging import get_logger
@@ -15,6 +21,10 @@ logger = get_logger(__name__)
 
 _MODEL_CACHE: Dict[Tuple[str, str, str], Any] = {}
 _MODEL_LOAD_FAILED: set[Tuple[str, str, str]] = set()  # keys that permanently failed after retry
+
+# Distinct exit code so a caller running this module as a subprocess can tell "this machine
+# cannot load the model at all" (stop the run) from "this one file failed" (skip it).
+MODEL_UNAVAILABLE_EXIT_CODE = 3
 
 
 class WhisperModelUnavailableError(RuntimeError):
@@ -83,6 +93,22 @@ def _infer_duration_sec(duration_sec: float, segments_out: list[dict[str, Any]])
     return max_end
 
 
+def _peak_rss_mb() -> float | None:
+    """
+    High-water resident set size for this process in MiB, or None where unsupported.
+
+    ru_maxrss is bytes on macOS but kibibytes on Linux. The value never decreases, so
+    under per-file subprocess isolation this reports that file's own peak, whereas an
+    in-process run reports the peak across every file handled so far — which is what
+    makes the accumulation visible.
+    """
+    if resource is None:
+        return None
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return raw / divisor
+
+
 def _default_whisperx_batch_size(*, device: str) -> int:
     """
     WhisperX can use a lot of RAM on CPU for long files; keep the default conservative.
@@ -127,21 +153,52 @@ def _ensure_writable_cache_env() -> Path:
     return cache_root
 
 
-# Errors that indicate a corrupt or incomplete model download.
+# Errors that mean the fetch never arrived: the machine is offline, a proxy refused the
+# tunnel, TLS failed, or the transfer backend broke. The cache on disk is not implicated.
+_NETWORK_MODEL_MARKERS = (
+    "max retries exceeded",
+    "connection error",
+    "connectionerror",
+    "connection refused",
+    "connection reset",
+    "proxyerror",
+    "unable to connect to proxy",
+    "tunnel connection failed",
+    "certificate verify failed",
+    "ssl",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "timed out",
+    "cas service error",
+    "read timeout",
+    "502 bad gateway",
+    "503 server error",
+    "504 gateway",
+)
+
+# Errors that indicate the bytes on disk are corrupt or incomplete, which a re-download fixes.
 _CORRUPT_MODEL_MARKERS = (
     "cannot load the target vocabulary",
     "no such file or directory",
     "failed to load",
     "unexpected end of file",
     "invalid load key",
-    "certificate verify failed",   # SSL error during model fetch
-    "ssl",
-    "connection error",
-    "max retries exceeded",
 )
 
 
+def _is_network_model_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _NETWORK_MODEL_MARKERS)
+
+
 def _is_corrupt_model_error(exc: BaseException) -> bool:
+    """
+    A download that never happened cannot have corrupted the cache, so network faults are
+    never treated as corruption. Purging on a proxy or TLS error deletes a perfectly good
+    multi-gigabyte model and turns a transient outage into a permanent one.
+    """
+    if _is_network_model_error(exc):
+        return False
     msg = str(exc).lower()
     return any(marker in msg for marker in _CORRUPT_MODEL_MARKERS)
 
@@ -160,6 +217,34 @@ def _purge_model_cache(model_name: str, cache_root: Path) -> bool:
     return False
 
 
+def _load_model_offline_first(whisperx: object, model_name: str, device: str, compute_type: str) -> object:
+    """
+    Load from the local cache without contacting Hugging Face when the files are there.
+
+    load_model() resolves the model revision over the network even when every file is
+    already cached, so a blocked proxy or an offline machine fails on a model we own.
+    Trying local-only first also makes runs reproducible and much faster to start.
+    """
+    try:
+        model = whisperx.load_model(  # type: ignore[attr-defined]
+            model_name, device, compute_type=compute_type, local_files_only=True,
+        )
+        logger.info(f"Loaded WhisperX model '{model_name}' from local cache (no network)")
+        return model
+    except TypeError:
+        # Older whisperx without the local_files_only parameter.
+        return whisperx.load_model(model_name, device, compute_type=compute_type)  # type: ignore[attr-defined]
+    except OSError as exc:
+        # huggingface_hub raises LocalEntryNotFoundError (an OSError) when a file is absent
+        # locally. Only that means "fetch it"; anything else — a bad checkpoint, a torch
+        # unpickling error — is left to the caller so it is not mistaken for a cache miss
+        # and answered with a pointless multi-gigabyte download.
+        logger.info(
+            f"Model '{model_name}' not fully cached ({exc.__class__.__name__}); fetching from Hugging Face"
+        )
+        return whisperx.load_model(model_name, device, compute_type=compute_type)  # type: ignore[attr-defined]
+
+
 def _load_model_with_recovery(
     whisperx: object,
     model_name: str,
@@ -168,14 +253,15 @@ def _load_model_with_recovery(
     cache_root: Path,
 ) -> object:
     """
-    Load a WhisperX model with automatic recovery from corrupt/incomplete caches.
+    Load a WhisperX model, recovering from a corrupt cache but never from a network fault.
 
-    On first failure that looks like a corrupt download (missing vocab, SSL error,
-    truncated file, etc.) the cached model directory is purged and the load is
-    retried once, allowing a fresh download.
+    A cached model loads without touching the network. Only genuinely corrupt or incomplete
+    bytes on disk (missing vocab, truncated file) trigger a purge and re-download; an
+    unreachable Hugging Face leaves the cache untouched and stops the run, because deleting
+    a good model while the network is down makes the problem permanent.
 
-    If the retry also fails, the key is added to _MODEL_LOAD_FAILED so that
-    subsequent videos skip the load immediately rather than re-attempting.
+    If a load fails unrecoverably, the key is added to _MODEL_LOAD_FAILED so that subsequent
+    videos fail fast instead of each re-attempting a multi-gigabyte download.
     """
     cache_key = (model_name, device, compute_type)
 
@@ -187,8 +273,16 @@ def _load_model_with_recovery(
         )
 
     try:
-        return whisperx.load_model(model_name, device, compute_type=compute_type)  # type: ignore[attr-defined]
+        return _load_model_offline_first(whisperx, model_name, device, compute_type)
     except Exception as first_exc:
+        if _is_network_model_error(first_exc):
+            _MODEL_LOAD_FAILED.add(cache_key)
+            raise WhisperModelUnavailableError(
+                f"WhisperX model '{model_name}' could not be fetched: {first_exc!r}. "
+                "The cache was left intact. Check that huggingface.co is reachable "
+                "(HTTP_PROXY/HTTPS_PROXY may be blocking it) and re-run — "
+                "videos will be retried in the next run."
+            ) from first_exc
         if not _is_corrupt_model_error(first_exc):
             raise
         logger.warning(
@@ -438,7 +532,12 @@ def transcribe_audio_files(
             json.dump(json_obj, f, ensure_ascii=False, indent=2)
 
         elapsed = time.time() - start_ts
-        logger.info(f"Saved transcript: {out_file} (duration={duration_sec:.1f}s, wall={elapsed:.1f}s, aligned={alignment_ok})")
+        peak_rss = _peak_rss_mb()
+        rss_note = f", peak_rss={peak_rss:.0f}MiB" if peak_rss is not None else ""
+        logger.info(
+            f"Saved transcript: {out_file} (duration={duration_sec:.1f}s, wall={elapsed:.1f}s, "
+            f"aligned={alignment_ok}{rss_note})"
+        )
 
     return output_dir
 
@@ -596,7 +695,12 @@ def transcribe_audio_directory(
             json.dump(json_obj, f, ensure_ascii=False, indent=2)
 
         elapsed = time.time() - start_ts
-        logger.info(f"Saved transcript: {out_file} (duration={duration_sec:.1f}s, wall={elapsed:.1f}s, aligned={alignment_ok})")
+        peak_rss = _peak_rss_mb()
+        rss_note = f", peak_rss={peak_rss:.0f}MiB" if peak_rss is not None else ""
+        logger.info(
+            f"Saved transcript: {out_file} (duration={duration_sec:.1f}s, wall={elapsed:.1f}s, "
+            f"aligned={alignment_ok}{rss_note})"
+        )
 
     return output_dir
 
@@ -624,29 +728,33 @@ def main() -> None:
     parser.add_argument("--skip_if_exists", action="store_true", help="Skip transcription if output JSON exists and is non-empty.")
 
     args = parser.parse_args()
-    if args.input_files:
-        transcribe_audio_files(
-            [Path(p) for p in args.input_files],
-            output_dir=Path(args.output_dir),
-            model_name=args.model,
-            languages_hint=args.languages_hint,
-            device=args.device,
-            compute_type=args.compute_type,
-            diarize=args.diarize,
-            hf_token=args.hf_token,
-            skip_if_exists=bool(args.skip_if_exists),
-        )
-    else:
-        transcribe_audio_directory(
-            input_dir=Path(args.input_dir),
-            output_dir=Path(args.output_dir),
-            model_name=args.model,
-            languages_hint=args.languages_hint,
-            device=args.device,
-            compute_type=args.compute_type,
-            diarize=args.diarize,
-            hf_token=args.hf_token,
-        )
+    try:
+        if args.input_files:
+            transcribe_audio_files(
+                [Path(p) for p in args.input_files],
+                output_dir=Path(args.output_dir),
+                model_name=args.model,
+                languages_hint=args.languages_hint,
+                device=args.device,
+                compute_type=args.compute_type,
+                diarize=args.diarize,
+                hf_token=args.hf_token,
+                skip_if_exists=bool(args.skip_if_exists),
+            )
+        else:
+            transcribe_audio_directory(
+                input_dir=Path(args.input_dir),
+                output_dir=Path(args.output_dir),
+                model_name=args.model,
+                languages_hint=args.languages_hint,
+                device=args.device,
+                compute_type=args.compute_type,
+                diarize=args.diarize,
+                hf_token=args.hf_token,
+            )
+    except WhisperModelUnavailableError as exc:
+        logger.error(str(exc))
+        raise SystemExit(MODEL_UNAVAILABLE_EXIT_CODE) from exc
 
 
 if __name__ == "__main__":
